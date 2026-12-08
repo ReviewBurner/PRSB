@@ -1,5 +1,6 @@
 ---
 title: "Chimpanzee Gesture Ngrams"
+author: ""
 date: "`r format(Sys.time(), '%d-%m-%Y')`"
 output:
   pdf_document: 
@@ -22,10 +23,6 @@ editor_options:
     wrap: 72
 ---
 
-## Abstract
-Abstract
-Recent research has produced evidence for basic combinatorial abilities in the vocal systems of different animal species. Here, we investigate the structure of gesture sequences in Eastern chimpanzees (Pan troglodytes schweinfurthii) to detect whether gestural communication shows non-random combinations and how combinatorial rules influence predictability. As the parsing of signals into sequences is dependent on researcher decisions, we employ a multiverse approach, considering four different definitions of what constitutes a ‘sequence’ based on varying time thresholds. Our results indicate that sequences tend to be short (even with the most liberal time window) and that transitions between some gesture types occur more frequently than expected by chance, with some transitions showing significant association across all time windows. These transitions often involve repetition, suggesting persistence as a key aspect of chimpanzee gestural sequences. Information about previous gestures reduced uncertainty in predicting subsequent gestures. The order of gestures within sequences appears to be less critical than their cooccurrence, challenging assumptions based on the linear patterning derived from vocal communication. The findings highlight the importance of methodological choices in sequence definition and suggest that chimpanzee gestural communication is characterised by a mix of predictability and flexibility, with implications for understanding the evolution of complex communication systems.
-
 # Information
 
 The code provided below should enable researchers to replicate all results in this study. All functions are defined initially in this document, rather than standalone functions - use the Table of Content to navigate.
@@ -36,7 +33,7 @@ knitr::opts_chunk$set(
   echo = FALSE, 
   message = FALSE, 
   warning = FALSE, 
-  cache = TRUE,
+  cache = FALSE,
   cache.lazy = FALSE)
 options(digits = 7)
 ```
@@ -54,12 +51,15 @@ library(discrim)
 library(igraph)
 library(pROC)
 library(furrr)
+library(future)
+library(ggrepel)
 library(gridExtra)
 library(ggraph)
 library(ggdendro)
 library(infotheo)
 library(rstatix)
-library(keras)
+library(themis)
+library(naivebayes)
 set.seed(2807)
 ```
 
@@ -68,12 +68,107 @@ set.seed(2807)
 
 We have four datasets, each with a different time threshold for defining a sequence. We will load all datasets. They are consistently labelled as '_5sec' (5 second time threshold), '_rapid' (based on rapid sequence definitions), '_overlap' (overlapping sequences), and '_solitary' (solitary gestures).
 
-```{r load_data, cache=TRUE}
+```{r load_data, cache=FALSE}
 # Load .RData files
 load("Data/sequence_data_5sec.RData")
 load("Data/sequence_data_rapid.RData")
 load("Data/sequence_data_overlap.RData")
 load("Data/sequence_data_solitary.RData")
+```
+
+
+
+```{r gesture_frequency, cache=FALSE, fig.width=10, fig.height=5}
+
+# Calculate frequencies of individual gesture types
+gesture_frequency <- tibble(
+  gesture = str_trim(
+    unlist(str_split(sequences_5sec, ","))
+  )
+) %>%
+  filter(!is.na(gesture), gesture != "") %>%
+  count(gesture, name = "n", sort = TRUE) %>%
+  mutate(
+    rank = row_number(),
+    proportion = n / sum(n),
+    cumulative = cumsum(proportion)
+  )
+
+# Summary statistics
+gesture_frequency %>%
+  summarise(
+    total_gestures = sum(n),
+    gesture_types = n(),
+    minimum = min(n),
+    median = median(n),
+    maximum = max(n),
+    top_5_percent = 100 * sum(head(n, 5)) / sum(n),
+    top_10_percent = 100 * sum(head(n, 10)) / sum(n),
+    types_under_50 = sum(n <= 50)
+  ) %>%
+  knitr::kable(digits = 2)
+
+# Panel A: Ranked frequency distribution
+p1 <- gesture_frequency %>%
+  ggplot(aes(x = rank, y = n)) +
+  geom_col(fill = "#477B91", width = 0.85) +
+  theme_classic(base_size = 12) +
+  labs(
+    title = "A   Gesture frequencies",
+    x = "Gesture type (ranked)",
+    y = "Number of occurrences"
+  )
+
+# Panel B: Log-scaled rank-frequency distribution
+p2 <- gesture_frequency %>%
+  ggplot(aes(x = rank, y = n)) +
+  geom_point(
+    colour = "#477B91",
+    size = 2.5
+  ) +
+  geom_line(
+    colour = "#477B91",
+    linewidth = 0.7
+  ) +
+  scale_y_log10() +
+  theme_classic(base_size = 12) +
+  labs(
+    title = "B   Rank-frequency distribution",
+    x = "Gesture type (ranked)",
+    y = "Number of occurrences (log scale)"
+  )
+
+# Combine panels
+gesture_frequency_plot <- gridExtra::arrangeGrob(
+  p1, p2,
+  ncol = 2
+)
+
+grid::grid.newpage()
+grid::grid.draw(gesture_frequency_plot)
+
+# Export
+ggsave(
+  "FigureS_GestureFrequencies.tiff",
+  gesture_frequency_plot,
+  width = 10,
+  height = 5
+)
+
+ggsave(
+  "FigureS_GestureFrequencies.png",
+  gesture_frequency_plot,
+  width = 10,
+  height = 5,
+  dpi = 400
+)
+
+# Save frequency data
+write.csv(
+  gesture_frequency,
+  "GestureTypeFrequencies.csv",
+  row.names = FALSE
+)
 ```
 
 # Markov transitions
@@ -108,17 +203,10 @@ calculate_ngrams <- function(sequences, n = 2) {
     drop_na() %>%                  # Remove rows with missing n-grams
     filter(!str_detect(ngram, 'NA')) # Remove n-grams containing 'NA'
       
-  # Create a new column 'antecedent' by extracting the first (i-1) elements from each n-gram
-  ngrams$antecedent <- 
-    sapply(ngrams$ngram, function(x){
-      paste((str_split(x, ' ') %>% unlist())[1:(n-1)], collapse = ',')
-    })
-  
-  # Create a new column 'consequent' by extracting the i-th element from each n-gram
-  ngrams$consequent <- 
-    sapply(ngrams$ngram, function(x){
-      (str_split(x, ' ') %>% unlist())[n]
-    })
+  # Extract consequent (last token) and antecedent (all preceding tokens) — vectorised
+  ngrams$consequent <- str_extract(ngrams$ngram, '[^ ]+$')
+  ngrams$antecedent <- str_replace(ngrams$ngram, ' [^ ]+$', '') |>
+    str_replace_all(' ', ',')
   
   # Select and rearrange columns in the 'ngrams' data frame
   ngrams <- ngrams %>% 
@@ -148,8 +236,8 @@ bootstrap_n_grams_function <- function(observed_n_grams, sequences, n_bootstraps
     observed_order <- y %>% select(ngram)
     level <- str_count(observed_order$ngram[[1]], ' ') + 1
 
-    # Initialize an empty list 'boot'
-    boot <- lapply(1:n_bootstraps, function(k) {
+    # Run bootstrap iterations in parallel across available cores
+    boot <- future_map(1:n_bootstraps, function(k) {
       # Create a bootstrapped n-gram set
       boot_gram <- calculate_ngrams(
         sequences = sample(sequences, replace = TRUE),
@@ -160,24 +248,59 @@ bootstrap_n_grams_function <- function(observed_n_grams, sequences, n_bootstraps
       ordered_boot_gram <- left_join(observed_order, boot_gram, by = 'ngram') %>%
         replace_na(list('conditional_probability' = 0)) %>%
         pull(conditional_probability)
-    }) %>% bind_cols() %>% suppressMessages()
+    }, .options = furrr_options(seed = TRUE)) %>% bind_cols() %>% suppressMessages()
   })
 }
 
+
 create_plots_function <- function(observed_n_grams, bootstrap_n_grams) {
-  lapply(seq_along(observed_n_grams), function(y) {
-    # Create a data frame with counts, range, and range difference
-    data.frame(count = observed_n_grams[[y]]$antecedent_count,
-               t(apply(bootstrap_n_grams[[y]], 1, range))) %>% 
-      mutate(range = X2 - X1) %>% 
-      ggplot(aes(x = count, y = range)) +
-      geom_point(alpha = 0.3) + 
-      theme_bw() +
-      ylim(0, 1) + 
-      xlab('Observed Antecedent Count') + 
-      ylab('Range of Conditional Probabilities') + 
-      ggtitle(y + 1)  # Set the plot title based on the iteration
+
+  plots <- lapply(seq_along(observed_n_grams), function(y) {
+
+    # Convert bootstrap probabilities to a numeric matrix
+    boot_matrix <- as.matrix(bootstrap_n_grams[[y]])
+    storage.mode(boot_matrix) <- "numeric"
+
+    stopifnot(
+      nrow(boot_matrix) == nrow(observed_n_grams[[y]])
+    )
+
+    # Difference between maximum and minimum probabilities
+    probability_difference <- apply(
+      boot_matrix,
+      1,
+      function(x) {
+        diff(range(x, na.rm = TRUE))
+      }
+    )
+
+    # Prepare plotting data
+    plot_data <- data.frame(
+      count = observed_n_grams[[y]]$antecedent_count,
+      probability_difference = probability_difference
+    )
+
+    # Create an explicit ggplot object
+    p <- ggplot2::ggplot(
+      plot_data,
+      ggplot2::aes(
+        x = count,
+        y = probability_difference
+      )
+    ) +
+      ggplot2::geom_point(alpha = 0.3) +
+      ggplot2::theme_bw() +
+      ggplot2::coord_cartesian(ylim = c(0, 1)) +
+      ggplot2::labs(
+        x = "Observed antecedent count",
+        y = "Max–min difference in conditional probability",
+        title = paste0(y + 1, "-grams")
+      )
+
+    return(p)
   })
+
+  return(plots)
 }
 
 ```
@@ -223,50 +346,83 @@ Here, we bootstrap the data and calculate the conditional probabilities
 to check how stable the conditional probabilities are. Set n to 1000
 
 ```{r bootstrap_ngram_conditionals}
+plan(multisession,
+  workers = 16)
+
 # Create a bootstraps for all levels
 boot_5sec <- 
   bootstrap_n_grams_function(
     observed_n_grams = observed_n_grams_5sec, 
     sequences = sequences_5sec, 
-    n_bootstraps = 10)
+    n_bootstraps = 1000)
 
 boot_rapid <-
   bootstrap_n_grams_function(
     observed_n_grams = observed_n_grams_rapid, 
     sequences = sequences_rapid, 
-    n_bootstraps = 10)
+    n_bootstraps = 1000)
 
 boot_overlap <-
   bootstrap_n_grams_function(
     observed_n_grams = observed_n_grams_overlap, 
     sequences = sequences_overlap, 
-    n_bootstraps = 10)
+    n_bootstraps = 1000)
 
 boot_solitarygestures <-
   bootstrap_n_grams_function(
     observed_n_grams = observed_n_grams_solitarygestures, 
     sequences = sequences_solitary, 
-    n_bootstraps = 10)
+    n_bootstraps = 1000)
 
 
+
+plan(sequential)
 
 # Create a list of plots 'plots' using lapply, iterating through 'observed_n_grams'
-bootplot_5sec <- create_plots_function(observed_n_grams_5sec, boot_5sec)
-bootplot_rapid <- create_plots_function(observed_n_grams_rapid, boot_rapid)
-bootplot_overlap <- create_plots_function(observed_n_grams_overlap, boot_overlap)
-bootplot_solitarygestures <- create_plots_function(observed_n_grams_solitarygestures, boot_solitarygestures)
+
+bootplot_5sec <- create_plots_function(
+  observed_n_grams_5sec, boot_5sec
+)
+
+bootplot_rapid <- create_plots_function(
+  observed_n_grams_rapid, boot_rapid
+)
+
+bootplot_overlap <- create_plots_function(
+  observed_n_grams_overlap, boot_overlap
+)
+
+bootplot_solitarygestures <- create_plots_function(
+  observed_n_grams_solitarygestures,
+  boot_solitarygestures
+)
+
+# Check that the function now returns ggplot objects
+stopifnot(
+  all(vapply(
+    bootplot_5sec,
+    function(x) inherits(x, "ggplot"),
+    logical(1)
+  ))
+)
 
 ```
 
 Now, we plot the distribution of the range of bootstrapped conditional
-probabilities, with the frequency of the consequent element on the
+probabilities, with the frequency of the antecedent element on the
 x-axis and the probability range on the y-axis.
 
-```{r plots_ngram_boots}
+```{r plots_ngram_boots, fig.width=10, fig.height=8, cache=FALSE}
 
 # Arrange and display the plots in a grid
-do.call("grid.arrange", c(bootplot_5sec, ncol = 2))  
+
+gridExtra::grid.arrange(
+  grobs = bootplot_5sec,
+  ncol = 2
+)
 ```
+
+
 
 Even for 3-grams (two antecedents predicting third
 element) the conditional probabilities are highly unstable. We need to
@@ -274,11 +430,23 @@ drop 4-grams, the conditional probabilities are all over the place.
 
 Let's look at the different time intervals together.
 
-```{r plots_compare}
 
-# Arrange and display the plots in a grid
-grid.arrange(bootplot_5sec[[1]], bootplot_rapid[[1]], bootplot_overlap[[1]], bootplot_solitarygestures[[1]], ncol = 2)
+
+```{r plots_compare, fig.width=10, fig.height=8, cache=FALSE}
+
+compare_plots <- list(
+  bootplot_5sec[[1]],
+  bootplot_rapid[[1]],
+  bootplot_overlap[[1]],
+  bootplot_solitarygestures[[1]]
+)
+
+gridExtra::grid.arrange(
+  grobs = compare_plots,
+  ncol = 2
+)
 ```
+
 
 
 Interestingly, all follow a similar pattern (rare antecedents have unpredictable probabilities, with increasing sample size there is increasing stability), but the inflection points occur at different sample sizes, indicating that, if we had the same sample size, maybe the different would not have similar stability. We can actually check that by testing the re-test reliability of each given different sample sizes.
@@ -308,33 +476,25 @@ shuffle_sequences <- function(sequences) {
            size = length(all_elements),
            replace = FALSE)
   
-  # Reassemble the sequences with the same lengths as before
-  shuffled_sequences <- rep(NA, length(sequences))
-  idx <- 1
-  
-  # Loop through each sequence
-  for (i in 1:length(sequences)) {
-    # Calculate the length of the original sequence
-    len <- length(strsplit(sequences[i], ",")[[1]])
-    
-    # Reconstruct the shuffled sequence by pasting the shuffled elements
-    shuffled_sequences[i] <-
-      paste(shuffled_elements[idx:(idx + len - 1)], collapse = ",")
-    
-    # Update the index for the next sequence
-    idx <- idx + len
-  }
+  # Reassemble sequences with the same lengths as before — vectorised
+  lens   <- lengths(strsplit(sequences, ","))
+  ends   <- cumsum(lens)
+  starts <- c(1L, ends[-length(ends)] + 1L)
+  shuffled_sequences <- mapply(
+    function(s, e) paste(shuffled_elements[s:e], collapse = ","),
+    starts, ends
+  )
   
   return(shuffled_sequences)
 }
 
 # Function to generate random n-grams for a given dataset
-generate_random_ngrams <- function(observed_ngrams, sequences) {
+generate_random_ngrams <- function(observed_ngrams, sequences, num_iterations = 1000) {
   lapply(observed_ngrams, function(y) {
     observed_order <- y %>% select(ngram)
-    level <- str_count(observed_order$ngram[[1]], ',') + 1
+    level <- str_count(observed_order$ngram[[1]], ' ') + 1
     
-    randomised <- lapply(1:100, function(k) {
+    randomised <- future_map(1:num_iterations, function(k) {
       random_gram <- calculate_ngrams(
         sequences = shuffle_sequences(sequences), 
         n = level
@@ -344,30 +504,64 @@ generate_random_ngrams <- function(observed_ngrams, sequences) {
         replace_na(list('conditional_probability' = 0)) %>% 
         pull(conditional_probability)
       
-    }) %>% bind_cols() %>% suppressMessages()
+    }, .options = furrr_options(seed = TRUE)) %>% bind_cols() %>% suppressMessages()
   })
 }
 
 
 # Function to update observed n-grams with expected values and p-values
+
 update_observed_ngrams <- function(observed_ngrams, random_ngrams) {
+
   lapply(seq_along(observed_ngrams), function(y) {
-    observed_ngrams[[y]] %>% 
-      mutate(expected = apply(random_ngrams[[y]], 1, mean)) %>% 
-      mutate(pvalue = sapply(1:nrow(observed_ngrams[[y]]), function(k) {
-        mean(observed_ngrams[[y]]$conditional_probability[k] <= random_ngrams[[y]][k,])
-      })) %>% 
-      mutate(level = y + 1)
+
+    observed <- observed_ngrams[[y]]
+    null_matrix <- as.matrix(random_ngrams[[y]])
+
+    stopifnot(nrow(null_matrix) == nrow(observed))
+
+    # Number of permutations
+    B <- ncol(null_matrix)
+
+    # Number of null probabilities >= observed probability
+    extreme_counts <- rowSums(
+      sweep(
+        null_matrix,
+        1,
+        observed$conditional_probability,
+        FUN = ">="
+      )
+    )
+
+    observed %>%
+      mutate(
+        expected = rowMeans(null_matrix),
+
+        # Standard permutation p-value
+        pvalue_raw = (extreme_counts + 1) / (B + 1),
+
+        # Benjamini-Hochberg FDR correction
+        pvalue_fdr = p.adjust(
+          pvalue_raw,
+          method = "BH"
+        ),
+
+        # Preserve compatibility with existing code
+        pvalue = pvalue_fdr,
+
+        level = y + 1
+      )
   })
 }
+
 # Function to generate random n-grams for a given dataset
-generate_bootstrapped_ngrams <- function(observed_ngrams, sequences) {
+generate_bootstrapped_ngrams <- function(observed_ngrams, sequences, num_iterations = 1000) {
   lapply(observed_ngrams, function(y) {
     
     observed_order <- y %>% select(ngram)
-    level <- str_count(observed_order$ngram[[1]], ',') + 1
+    level <- str_count(observed_order$ngram[[1]], ' ') + 1
     
-    randomised <- lapply(1:10, function(k) {
+    randomised <- future_map(1:num_iterations, function(k) {
       
       sequences_for_boot <-
         sequences[sample(1:length(sequences), length(sequences), replace = TRUE)]
@@ -381,16 +575,16 @@ generate_bootstrapped_ngrams <- function(observed_ngrams, sequences) {
         replace_na(list('conditional_probability' = 0)) %>% 
         pull(conditional_probability)
       
-    }) %>% bind_cols() %>% suppressMessages()
+    }, .options = furrr_options(seed = TRUE)) %>% bind_cols() %>% suppressMessages()
   })
 }
 
 
-process_ngrams <- function(observed_ngrams_list, sequences, random = 'random') {
+process_ngrams <- function(observed_ngrams_list, sequences, random = 'random', num_iterations = 1000) {
   if (random == 'random') {
-    random_ngrams_list <- generate_random_ngrams(observed_ngrams_list, sequences)
+    random_ngrams_list <- generate_random_ngrams(observed_ngrams_list, sequences, num_iterations = num_iterations)
   } else if (random == 'bootstrapped') {
-    random_ngrams_list <- generate_bootstrapped_ngrams(observed_ngrams = observed_ngrams_list, sequences = sequences)
+    random_ngrams_list <- generate_bootstrapped_ngrams(observed_ngrams = observed_ngrams_list, sequences = sequences, num_iterations = num_iterations)
   }
   updated_observed_ngrams_list <- update_observed_ngrams(observed_ngrams_list, random_ngrams_list)
   return(updated_observed_ngrams_list)
@@ -412,7 +606,7 @@ generate_graph <- function(compare.mat) {
   
   # Prepare data by removing all combinations that do not meet probability and significance standards
   compare.mat <- compare.mat %>%
-    filter(count >= 5 & pvalue <= 0.05)
+    filter(count >= 5 & pvalue_fdr <= 0.05)
   
   # Set element1 and element2
   compare.mat <- compare.mat %>%
@@ -485,14 +679,21 @@ Here, we generate the significance values for the different time frames. We will
 
 
 
-```{r process_ngrams}
+```{r process_ngrams, cache=TRUE, cache.lazy=FALSE}
+plan(multisession,
+  workers = 16)
+
 # Applying the function to different datasets
-observed_n_grams_5sec <- process_ngrams(observed_n_grams_5sec, sequences_5sec)
-observed_n_grams_rapid <- process_ngrams(observed_n_grams_rapid, sequences_rapid)
-observed_n_grams_overlap <- process_ngrams(observed_n_grams_overlap, sequences_overlap)
-observed_n_grams_solitarygestures <- process_ngrams(observed_n_grams_solitarygestures, sequences_solitary)
+observed_n_grams_5sec <- process_ngrams(observed_n_grams_5sec, sequences_5sec, 
+                                        num_iterations = 20000)
+observed_n_grams_rapid <- process_ngrams(observed_n_grams_rapid, sequences_rapid, 
+                                         num_iterations = 20000)
+observed_n_grams_overlap <- process_ngrams(observed_n_grams_overlap, sequences_overlap, 
+                                           num_iterations = 20000)
+observed_n_grams_solitarygestures <- 
+  process_ngrams(observed_n_grams_solitarygestures, sequences_solitary, num_iterations = 20000)
 
-
+plan(sequential)
 ```
 
 ### List significant ngrams
@@ -503,19 +704,40 @@ Sequences at 5 seconds. Change the time frame to see the significance there.
 ```{r list_significant_ngrams}
 
 # Combine all data frames in the 'observed_n_grams' list into a single data frame
-observed_n_grams_5sec %>% 
-  bind_rows() %>% 
-  # Filter rows where 'pvalue' is less than or equal to 0.05 and 'count' is greater than or equal to 5
-  filter(pvalue <= 0.05 & count >= 5) %>% 
-  # Arrange the data frame in descending order of 'level'
-  arrange(desc(level)) %>% 
-  # Select all columns except 'ngram'
-  select(-ngram, -antecedent_count, -consequent_count, -specificity) %>% 
-  #round all numeric variables to 3 decimal places
-  mutate_if(is.numeric, ~ round(., 3)) %>%
-  filter(level %in% c(2,3)) %>% 
-  select(-level) %>% 
-  write.table("clipboard", sep="\t", row.names=FALSE)
+
+ngram_significance_table <- observed_n_grams_5sec %>%
+  bind_rows() %>%
+  filter(count >= 5, level %in% c(2, 3)) %>%
+  mutate(
+    significant_raw = pvalue_raw <= 0.05,
+    significant_fdr = pvalue_fdr <= 0.05
+  ) %>%
+  select(
+    level,
+    antecedent,
+    consequent,
+    count,
+    conditional_probability,
+    expected,
+    pvalue_raw,
+    pvalue_fdr,
+    significant_raw,
+    significant_fdr
+  ) %>%
+  arrange(level, pvalue_raw)
+
+# Display complete table, including non-significant transitions
+knitr::kable(
+  ngram_significance_table,
+  digits = 4
+)
+
+# Save for supplementary material
+write.csv(
+  ngram_significance_table,
+  "ngram_significance_results.csv",
+  row.names = FALSE
+)
 
 ```
 
@@ -569,7 +791,7 @@ combined_significance <-
       select(significance_solitarygestures, antecedent, consequent),
     by = c('antecedent', 'consequent')
   ) %>%
-  mutate_all( ~ replace_na(., 0))
+  mutate(across(everything(), ~ replace_na(., 0)))
 
 # count for each row how many of the significance values are 1
 
@@ -592,7 +814,7 @@ combined_significance %>%
 ```
 
 
-Here is what the network of only the shared transitions looks like - we use 3 shared instead of 4 to be less conservative.
+Here is what the network of only the shared transitions looks like - we use 2 shared instead of 4 to be less conservative.
 
 
 ```{r shared_transition_network}
@@ -601,7 +823,7 @@ Here is what the network of only the shared transitions looks like - we use 3 sh
 
 net_share <-
   combined_significance %>% 
-  filter(significance_total >= 3) %>% 
+  filter(significance_total >= 2) %>% 
   select(antecedent, consequent, significance_total) %>% 
   as.matrix() %>% 
   graph_from_data_frame(directed = TRUE) 
@@ -634,6 +856,13 @@ net_share <- net_share %>%
 
 net_share
 
+ggsave(
+  "Figure3.tiff",
+  net_share,
+  width = 12,
+  height = 9
+)
+
 ```
 
 ## Networks
@@ -649,7 +878,10 @@ plot_list <- lapply(ngram_list, generate_graph)
 plot_list <- lapply(seq_along(plot_list), function(i){plot_list[[i]] + ggtitle(names(ngram_list)[i])})
 
 # Display all plots
-do.call(grid.arrange, c(plot_list, ncol = 3))
+gridExtra::grid.arrange(
+  grobs = lapply(plot_list, ggplot2::ggplotGrob),
+  ncol = 3
+)
 
 
 ```
@@ -698,8 +930,217 @@ net_share
 
 ```
 
+
+```{r rapid_response_network2, fig.width=12, fig.height=9, cache=FALSE}
+
+# One row per significant directed transition
+edges_fig4 <- combined_significance %>%
+  filter(
+    significance_rapid == 1 |
+      significance_solitarygestures == 1
+  ) %>%
+  transmute(
+    from = as.character(antecedent),
+    to = as.character(consequent),
+    status = case_when(
+      significance_rapid == 1 &
+        significance_solitarygestures == 1 ~ "Both",
+      significance_rapid == 1 ~ "Rapid-fire only",
+      TRUE ~ "Solitary only"
+    )
+  ) %>%
+  distinct()
+
+# Construct one directed network
+graph_fig4 <- igraph::graph_from_data_frame(
+  edges_fig4,
+  directed = TRUE
+)
+
+set.seed(2807)
+
+figure4 <- ggraph::ggraph(
+  graph_fig4,
+  layout = "fr"
+) +
+
+  # Curved arrows separate reciprocal transitions
+  ggraph::geom_edge_fan(
+    aes(
+      edge_colour = status,
+      edge_linetype = status,
+      filter = from != to
+    ),
+    strength = 1.3,
+    edge_width = 1.3,
+    alpha = 0.85,
+    arrow = grid::arrow(
+      length = grid::unit(2.5, "mm"),
+      type = "closed"
+    ),
+    start_cap = ggraph::circle(2.5, "mm"),
+    end_cap = ggraph::circle(3, "mm")
+  ) +
+
+  # Show self-repetitions as loops
+  ggraph::geom_edge_loop(
+    aes(
+      edge_colour = status,
+      filter = from == to,
+      span = 65,
+      strength = 0.9
+    ),
+    edge_width = 1.1,
+    edge_linetype = "dashed",
+    alpha = 0.9
+  ) +
+
+  # Gesture nodes
+  ggraph::geom_node_point(
+    colour = "black",
+    fill = "white",
+    shape = 21,
+    size = 3.5,
+    stroke = 0.7
+  ) +
+
+  # Label every gesture once
+  ggraph::geom_node_text(
+    aes(label = name),
+    repel = TRUE,
+    size = 3.8,
+    max.overlaps = Inf
+  ) +
+
+  ggraph::scale_edge_colour_manual(
+    name = "Significant in",
+    values = c(
+      "Both" = "#333333",             # Dark grey
+      "Rapid-fire only" = "#0072B2",  # Blue
+      "Solitary only" = "#E69F00"     # Orange
+    )
+  ) +
+  ggraph::scale_edge_linetype_manual(
+    name = "Significant in",
+    values = c(
+      "Both" = "solid",
+      "Rapid-fire only" = "longdash",
+      "Solitary only" = "dotted"
+    )
+  )+
+
+  labs(
+    title = "Significant transitions across sequence definitions"
+  ) +
+
+  ggraph::theme_graph(base_family = "sans") +
+
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(
+      hjust = 0.5,
+      size = 13,
+      face = "bold"
+    )
+  )
+
+figure4
+
+ggsave(
+  "Figure4_combined_network.tiff",
+  figure4,
+  width = 12,
+  height = 9
+)
+```
+
+
 Rapid fire sequences are focused on object-related and contact gestures (stomping, hitting, biting, embracing) while the ones that definitely need response waiting are often those that cannot be physically done too quickly together or those that in a rapid-fire sequence would not be marked as distinct (without response waiting, there would be no way to tease apart Grab, GrabHold, Touch, and Push).
 
+## Summary of transitions
+
+```{r summary_transitions}
+
+summarise_significant_ngrams <- function(
+    ngram_datasets,
+    repertoire_size = 42,
+    min_count = 5,
+    alpha = 0.05
+) {
+
+  purrr::imap_dfr(ngram_datasets, function(ngram_list, dataset_name) {
+
+    purrr::map_dfr(2:3, function(n) {
+
+      # First list element = bigrams; second = trigrams
+      dat <- ngram_list[[n - 1]]
+
+      stopifnot(
+        all(c("count", "pvalue_raw", "pvalue_fdr") %in% names(dat))
+      )
+
+      eligible <- !is.na(dat$count) & dat$count >= min_count
+
+      significant_raw <- eligible &
+        !is.na(dat$pvalue_raw) &
+        dat$pvalue_raw <= alpha
+
+      significant_fdr <- eligible &
+        !is.na(dat$pvalue_fdr) &
+        dat$pvalue_fdr <= alpha
+
+      n_observed <- nrow(dat)
+      n_eligible <- sum(eligible)
+
+      tibble::tibble(
+        dataset = dataset_name,
+        ngram = paste0(n, "-gram"),
+
+        theoretical_possible = repertoire_size^n,
+        observed_types = n_observed,
+        types_ge_5 = n_eligible,
+
+        significant_raw = sum(significant_raw),
+        significant_fdr = sum(significant_fdr),
+
+        pct_raw_observed =
+          round(100 * sum(significant_raw) / n_observed, 2),
+
+        pct_fdr_observed =
+          round(100 * sum(significant_fdr) / n_observed, 2),
+
+        pct_fdr_eligible =
+          round(100 * sum(significant_fdr) /
+                  ifelse(n_eligible > 0, n_eligible, NA_real_), 2)
+      )
+    })
+  })
+}
+
+# Apply to all four time windows
+ngram_summary <- summarise_significant_ngrams(
+  list(
+    "5 seconds" = observed_n_grams_5sec,
+    "Rapid-fire" = observed_n_grams_rapid,
+    "Overlap" = observed_n_grams_overlap,
+    "Solitary with waiting" = observed_n_grams_solitarygestures
+  )
+)
+
+knitr::kable(
+  ngram_summary,
+  digits = 2,
+  caption = "Significant n-grams across sequence definitions"
+)
+
+# Optional export
+write.csv(
+  ngram_summary,
+  "Ngram_Significance_Summary.csv",
+  row.names = FALSE
+)
+
+```
 
 # Significant 2-gram orders
 
@@ -736,68 +1177,107 @@ shuffle_within_sequences <- function(sequences) {
 }
 
 
-calculate_pvalues_within <- function(observed_n_grams, sequences, n = 2, num_iterations = 1000) {
-  # Extract the observed order of n-grams
-  observed_order <- observed_n_grams[[1]] %>% select(ngram)
-  
-  # Generate random n-grams and calculate conditional probabilities
-  randomised_within <- lapply(1:num_iterations, function(k) {
-    # Shuffle sequences and calculate n-grams
-    random_gram <- calculate_ngrams(
-      sequences = shuffle_within_sequences(sequences),
-      n = n
+
+calculate_pvalues_within <- function(
+    observed_n_grams,
+    sequences,
+    n = 2,
+    num_iterations = 20000
+) {
+
+  observed <- observed_n_grams[[1]]
+
+  observed_order <- observed %>%
+    select(ngram)
+
+  randomised_within <- lapply(
+    seq_len(num_iterations),
+    function(k) {
+
+      random_gram <- calculate_ngrams(
+        sequences = shuffle_within_sequences(sequences),
+        n = n
+      )
+
+      left_join(
+        observed_order,
+        random_gram,
+        by = "ngram"
+      ) %>%
+        replace_na(
+          list(conditional_probability = 0)
+        ) %>%
+        pull(conditional_probability)
+    }
+  ) %>%
+    bind_cols() %>%
+    as.matrix()
+
+  B <- ncol(randomised_within)
+
+  # Count random probabilities >= observed
+  extreme_counts <- rowSums(
+    sweep(
+      randomised_within,
+      1,
+      observed$conditional_probability,
+      FUN = ">="
     )
-    
-    # Join the observed order with the bootstrapped n-grams
-    ordered_random_gram <- left_join(observed_order, random_gram, by = 'ngram') %>% 
-      replace_na(list('conditional_probability' = 0)) %>% 
-      pull(conditional_probability)
-  }) %>% bind_cols() %>% suppressMessages()
-  
-  # Extract the y-th element from 'observed_n_grams'
-  observed_n_grams[[1]] <- observed_n_grams[[1]] %>% 
-    # Calculate the 'expected' value by taking the mean of corresponding values in 'random_n_grams'
-    mutate(expected_within = apply(randomised_within, 1, mean)) %>% 
-    # Calculate 'pvalue' for each row in the data frame
-    mutate(pvalue_within = sapply(1:nrow(observed_n_grams[[1]]), function(k) {
-      # Calculate the mean where 'conditional_probability' is less than or equal to values in 'random_n_grams'
-      mean(observed_n_grams[[1]]$conditional_probability[k] <= randomised_within[k,])
-    }))
-  
-  # Return the modified observed n-grams with p-values
-  return(observed_n_grams[[1]])
+  )
+
+  observed <- observed %>%
+    mutate(
+      expected_within = rowMeans(randomised_within),
+
+      pvalue_within_raw = (extreme_counts + 1) / (B + 1),
+
+      pvalue_within_fdr = p.adjust(
+        pvalue_within_raw,
+        method = "BH"
+      ),
+
+      # Compatibility with existing code
+      pvalue_within = pvalue_within_fdr
+    )
+
+  return(observed)
 }
+
 
 ```
 
 ## Generate significance values
 
-```{r randomised_within}
+```{r randomised_within, cache=TRUE, cache.lazy=FALSE}
+
+plan(multisession,
+  workers = 16)
 
 observed_n_grams_5sec[[1]] <- 
   calculate_pvalues_within(observed_n_grams_5sec, 
                            sequences_5sec, 
                            n = 2, 
-                           num_iterations = 10)
+                           num_iterations = 20000)
 
 observed_n_grams_rapid[[1]] <- 
   calculate_pvalues_within(observed_n_grams_rapid, 
                            sequences_rapid, 
                            n = 2, 
-                           num_iterations = 10)
+                           num_iterations = 20000)
 
 observed_n_grams_overlap[[1]] <-
   calculate_pvalues_within(observed_n_grams_overlap, 
                            sequences_overlap, 
                            n = 2, 
-                           num_iterations = 10)
+                           num_iterations = 20000)
 
 observed_n_grams_solitarygestures[[1]] <-
   calculate_pvalues_within(observed_n_grams_solitarygestures, 
                            sequences_solitary, 
                            n = 2, 
-                           num_iterations = 10)
+                           num_iterations = 20000)
 
+plan(sequential)
 ```
 
 Make a list of the significant n-grams.
@@ -805,24 +1285,218 @@ Make a list of the significant n-grams.
 ```{r list_significant_within}
 
 # Combine all data frames in the 'observed_n_grams' list into a single data frame
-observed_n_grams_5sec[[1]] %>% 
 
-  # Filter rows where 'pvalue' is less than or equal to 0.05 and 'count' is greater than or equal to 5
-  filter(pvalue_within <= 0.05 & count >= 5 & antecedent != consequent) %>% 
+observed_n_grams_5sec[[1]] %>%
+  filter(
+    count >= 5,
+    antecedent != consequent
+  ) %>%
+  mutate(
+    improvement = conditional_probability - expected_within,
+    significant_raw = pvalue_within_raw <= 0.05,
+    significant_fdr = pvalue_within_fdr <= 0.05
+  ) %>%
+  select(
+    antecedent,
+    consequent,
+    count,
+    conditional_probability,
+    expected_within,
+    improvement,
+    pvalue_within_raw,
+    pvalue_within_fdr,
+    significant_raw,
+    significant_fdr
+  ) %>%
+  arrange(pvalue_within_raw) %>%
+  knitr::kable(digits = 4)
 
-  # Select all columns except 'ngram'
-  select(-ngram) %>% 
-  mutate(improvement = conditional_probability - expected_within) %>% 
-  arrange(desc(improvement)) %>% 
-  select(antecedent, consequent, count, conditional_probability, expected_within, improvement) %>% 
-
-  # Display the data frame in a tabular format using the 'kable' function with the 'simple' format
-  kable(format = 'simple')
 
 ```
 
 It mainly seems like physical contact (Bite, Pull, Push, Touch) usually
 follows rather than precedes other gestures.
+
+
+# Markov null model for Trigrams
+
+```{r markov_null_trigrams, cache=TRUE, message=FALSE, warning=FALSE}
+
+
+# Number of simulations (increase after checking runtime locally)
+num_markov <- 20000
+set.seed(2807)
+
+# Split each five-second sequence into gesture types
+sequence_elements <- str_split(sequences_5sec, pattern = "\\s*,\\s*")
+sequence_elements <- lapply(sequence_elements, trimws)
+stopifnot(all(lengths(sequence_elements) >= 1))
+
+gesture_types <- sort(unique(unlist(sequence_elements)))
+
+# Observed bigram transitions
+bigram_elements <- bind_rows(lapply(sequence_elements, function(x) {
+  if (length(x) < 2) return(NULL)
+  tibble(previous = head(x, -1), consequent = tail(x, -1))
+}))
+
+# First-order transition matrix (P(consequent | previous))
+transition_counts <- table(
+  factor(bigram_elements$previous, levels = gesture_types),
+  factor(bigram_elements$consequent, levels = gesture_types)
+)
+rownames(transition_counts) <- gesture_types
+colnames(transition_counts) <- gesture_types
+outgoing <- rowSums(transition_counts)
+transition_probabilities <- sweep(
+  transition_counts, 1, pmax(outgoing, 1), "/"
+)
+
+# A gesture occurring only at sequence ends has no estimated outgoing
+# transitions. Use the observed marginal frequency of consequents in this case.
+# Report how many such gestures require this fallback.
+no_outgoing <- which(outgoing == 0)
+consequent_frequencies <- colSums(transition_counts)
+fallback <- consequent_frequencies / sum(consequent_frequencies)
+if (length(no_outgoing) > 0) {
+  transition_probabilities[no_outgoing, ] <- rep(
+    fallback, each = length(no_outgoing)
+  )
+}
+stopifnot(all(abs(rowSums(transition_probabilities) - 1) < 1e-10))
+
+# Simulate one dataset with identical sequence lengths and starting gestures
+simulate_markov_sequences <- function() {
+  lapply(sequence_elements, function(x) {
+    n <- length(x)
+    generated <- character(n)
+    generated[1] <- x[1]
+    if (n > 1) {
+      for (j in 2:n) {
+        generated[j] <- sample(
+          gesture_types, size = 1,
+          prob = transition_probabilities[generated[j - 1], ]
+        )
+      }
+    }
+    generated
+  })
+}
+
+# Consecutive trigrams: no artificial START tokens
+extract_trigrams <- function(sequence_list) {
+  bind_rows(lapply(sequence_list, function(x) {
+    n <- length(x)
+    if (n < 3) return(NULL)
+    tibble(
+      A = x[seq_len(n - 2)],
+      B = x[2:(n - 1)],
+      C = x[3:n]
+    )
+  }))
+}
+
+# Overall information in A about C after accounting for B:
+# I(A; C | B) in bits. Compare against simulations to account for
+# finite-sample bias and sparse AB combinations.
+conditional_information <- function(trigrams) {
+  if (nrow(trigrams) == 0) return(NA_real_)
+  tab <- trigrams %>% count(A, B, C, name = "n") %>%
+    group_by(A, B) %>% mutate(n_ab = sum(n)) %>% ungroup() %>%
+    group_by(B, C) %>% mutate(n_bc = sum(n)) %>% ungroup() %>%
+    group_by(B) %>% mutate(n_b = sum(n)) %>% ungroup()
+  sum(tab$n / sum(tab$n) *
+      log2((tab$n * tab$n_b) / (tab$n_ab * tab$n_bc)))
+}
+
+# Observed statistics
+observed_trigrams <- extract_trigrams(sequence_elements)
+observed_cmi <- conditional_information(observed_trigrams)
+observed_trigram_counts <- observed_trigrams %>%
+  count(A, B, C, name = "count") %>%
+  group_by(A, B) %>%
+  mutate(antecedent_count = sum(count),
+         conditional_probability = count / antecedent_count) %>%
+  ungroup()
+
+# Simulate first-order sequences and collect the global statistic,
+# plus the count for every observed trigram type.
+null_cmi <- numeric(num_markov)
+null_counts <- matrix(0L, nrow(observed_trigram_counts), num_markov)
+observed_keys <- paste(
+  observed_trigram_counts$A,
+  observed_trigram_counts$B,
+  observed_trigram_counts$C,
+  sep = "::"
+)
+
+for (i in seq_len(num_markov)) {
+  random_trigrams <- extract_trigrams(simulate_markov_sequences())
+  null_cmi[i] <- conditional_information(random_trigrams)
+
+  random_counts <- random_trigrams %>% count(A, B, C, name = "n")
+  random_keys <- paste(random_counts$A, random_counts$B,
+                       random_counts$C, sep = "::")
+  matched <- match(observed_keys, random_keys)
+  present <- which(!is.na(matched))
+  null_counts[present, i] <- random_counts$n[matched[present]]
+}
+
+# Main test: a single system-level hypothesis
+markov_global_test <- tibble(
+  n_trigram_tokens = nrow(observed_trigrams),
+  n_distinct_trigrams = nrow(observed_trigram_counts),
+  n_observed_ge_5 = sum(observed_trigram_counts$count >= 5),
+  gestures_without_outgoing = length(no_outgoing),
+  observed_cmi_bits = observed_cmi,
+  expected_cmi_bits = mean(null_cmi),
+  lower_null = quantile(null_cmi, .025),
+  upper_null = quantile(null_cmi, .975),
+  pvalue_raw = (1 + sum(null_cmi >= observed_cmi)) / (num_markov + 1)
+)
+
+# Exploratory individual trigram comparisons.
+# Use *counts*, not conditional probabilities set to zero when an AB
+# antecedent is absent from a simulated dataset.
+# The trigrams are selected because they occurred in observed data;
+# therefore per-trigram p-values are exploratory rather than a
+# confirmatory FDR-controlled discovery claim.
+markov_trigram_results <- observed_trigram_counts %>%
+  mutate(
+    expected_count = rowMeans(null_counts),
+    pvalue_raw = (1 + rowSums(sweep(null_counts, 1, count, ">="))) /
+      (num_markov + 1),
+    pvalue_fdr = p.adjust(pvalue_raw, method = "BH"),
+    significant_raw = pvalue_raw <= .05,
+    significant_fdr = pvalue_fdr <= .05
+  ) %>%
+  arrange(pvalue_raw, desc(count))
+
+# Primary result and the recurrent observed combinations
+knitr::kable(markov_global_test, digits = 4)
+knitr::kable(markov_trigram_results %>% filter(count >= 5), digits = 4)
+
+write.csv(markov_global_test,
+          "Markov_first_order_global_test.csv", row.names = FALSE)
+write.csv(markov_trigram_results,
+          "Markov_first_order_trigram_tests.csv", row.names = FALSE)
+
+# Diagnostic: does the observed global statistic exceed the Markov null?
+markov_null_figure <- ggplot(tibble(null_cmi = null_cmi),
+                              aes(x = null_cmi)) +
+  geom_histogram(bins = 35, fill = "grey70", colour = "white") +
+  geom_vline(xintercept = observed_cmi,
+             linewidth = 1, colour = "black") +
+  theme_classic() +
+  labs(x = "Conditional mutual information I(A; C | B), bits",
+       y = "Simulated first-order Markov datasets",
+       subtitle = "Vertical line: observed dataset")
+print(markov_null_figure)
+```
+
+### Interpretation
+
+The global p-value tests whether the earlier gesture (A) contributes additional dependence with C beyond the immediately preceding gesture (B), after accounting for estimation bias under this fitted first-order Markov model. A non-significant result is *not* evidence of no higher-order structure; the 1,041 trigram observations across hundreds of types provide limited power. The individual trigram count tests are exploratory (particularly because their hypotheses were selected from observed data). The null preserves initial gestures and sequence lengths exactly and estimated first-order transitions in expectation. It does **not** guarantee identical empirical bigram counts in each simulated replicate.
 
 
 # Entropy
@@ -878,20 +1552,13 @@ ngram_predictor <- function(sequence_variable,
     ) %>%
     drop_na()
 
+  # Build antecedent/consequent columns vectorised instead of row-by-row lapply
   antecedent_sequences <-
-    lapply(new_data$ngram, function(x) {
-      antecedent <- str_split(x, " ") %>%
-        unlist()
-      consequent <- antecedent[n + 1]
-      antecedent <- antecedent[1:n] %>%
-        str_c(collapse = " ")
-      return(data.frame(
-        antecedent = antecedent,
-        consequent = consequent
-      ))
-    }) %>%
-    bind_rows() %>%
-    mutate(rownumber = new_data$rownumber) %>%
+    data.frame(
+      antecedent = str_replace(new_data$ngram, ' [^ ]+$', ''),
+      consequent = str_extract(new_data$ngram, '[^ ]+$'),
+      rownumber  = new_data$rownumber
+    ) %>%
     filter(consequent != 'NA') %>%
     filter(!(str_detect(antecedent, ' NA') | str_detect(antecedent, 'NA ')))
 
@@ -899,7 +1566,7 @@ ngram_predictor <- function(sequence_variable,
 }
 
 calculate_entropy <- function(sequences, iterations = 20) {
-  lapply(1:iterations, function(y) {
+  future_map(1:iterations, function(y) {
     boot_sequences <- sample(sequences, replace = TRUE)
     
     # Create antecedent and consequent split
@@ -909,11 +1576,9 @@ calculate_entropy <- function(sequences, iterations = 20) {
     
     # Remove those with only two elements
     ngram_antecedent_3gram <-
-      ngram_antecedent %>% 
-      filter(A != 'START') %>% 
-      rowwise() %>% 
-      mutate(antecedent_sorted = paste(sort(c(A, B)), collapse = ',')) %>% 
-      ungroup()
+      ngram_antecedent %>%
+      filter(!str_detect(A, "^\\[?START\\]?$")) %>%
+      mutate(antecedent_sorted = if_else(A <= B, paste(A, B, sep = ','), paste(B, A, sep = ',')))
     
     # Create antecedent and consequent split for randomised sequence
     ngram_randomised <- 
@@ -922,10 +1587,8 @@ calculate_entropy <- function(sequences, iterations = 20) {
     
     ngram_randomised_3gram <-
       ngram_randomised %>% 
-      filter(A != 'START') %>% 
-      rowwise() %>% 
-      mutate(antecedent_sorted = paste(sort(c(A, B)), collapse = ',')) %>% 
-      ungroup()
+      filter(!str_detect(A, "^\\[?START\\]?$")) %>%
+      mutate(antecedent_sorted = if_else(A <= B, paste(A, B, sep = ','), paste(B, A, sep = ',')))
     
     # Calculate entropies for real and shuffled sequences
     entropy_values <- data.frame(
@@ -947,7 +1610,7 @@ calculate_entropy <- function(sequences, iterations = 20) {
     )
     
     return(entropy_values)
-  })
+  }, .options = furrr_options(seed = TRUE))
 }
 
 
@@ -955,7 +1618,7 @@ sample_entropy <- function(sequences, iterations = 5, dataset_name = '5sec') {
 
   k <- rep(seq(1, 0.1, length.out = 10), iterations)
   
-  boot_entropies <- lapply(k, function(y){
+  boot_entropies <- future_map(k, function(y){
     
     # split sequences randomly into two equally sized halves
     seq_split1 <- sample(1:length(sequences), (length(sequences)/2) * y)
@@ -994,7 +1657,7 @@ sample_entropy <- function(sequences, iterations = 5, dataset_name = '5sec') {
       ) %>% 
         mutate(sample_size = if_else(level == 1, sum(seq_2$count), sum(seq_3$count)))
     )
-  }) %>% 
+  }, .options = furrr_options(seed = TRUE)) %>% 
     bind_rows() %>% 
     mutate(entropy_ratio = entropy / expected_entropy) %>% 
     suppressMessages()
@@ -1037,55 +1700,130 @@ entropy_compare_plot <- function(sample_entropy, facet = T, upper_y = 1.1){
 
 Calculate the entropies across all 5 datasets.
 
-```{r conditional_entropies_all}
+```{r conditional_entropies_all, cache=TRUE, cache.lazy=FALSE}
+plan(multisession,
+  workers = 16)
 
-bootstrapped_entropy_5sec <- calculate_entropy(sequences_5sec, iterations = 10)
-bootstrapped_entropy_rapid <- calculate_entropy(sequences_rapid, iterations = 10)
-bootstrapped_entropy_solitarygestures <- calculate_entropy(sequences_solitary, iterations = 10)
-bootstrapped_entropy_overlap <- calculate_entropy(sequences_overlap, iterations = 10)
+bootstrapped_entropy_5sec <- calculate_entropy(sequences_5sec, iterations = 20000)
+bootstrapped_entropy_rapid <- calculate_entropy(sequences_rapid, iterations = 20000)
+bootstrapped_entropy_solitarygestures <- calculate_entropy(sequences_solitary, iterations = 20000)
+bootstrapped_entropy_overlap <- calculate_entropy(sequences_overlap, iterations = 20000)
 
+plan(sequential)
 ```
 
 Let's plot this.
 
-```{r entropy_plot}
+```{r entropy_plot, fig.width=8, fig.height=5, cache=FALSE}
 
-entropy_values <- bootstrapped_entropy_5sec %>% bind_rows()
+# Extract existing bootstrap estimates
+fig7_data <- bind_rows(bootstrapped_entropy_5sec) %>%
+  filter(
+    (level == 1 & order == "observed") |
+    (level == 2 & order %in% c("observed", "alphabetical"))
+  ) %>%
+  mutate(
+    condition = case_when(
+      level == 1 ~ "One antecedent",
+      level == 2 & order == "observed" ~ "Observed Bigram",
+      level == 2 & order == "alphabetical" ~ "Alphabetised Bigram"
+    ),
+    entropy_ratio = entropy / expected_entropy
+  ) %>%
+  filter(is.finite(entropy_ratio)) %>%
+  mutate(
+    condition = factor(
+      condition,
+      levels = c(
+        "One antecedent",
+        "Observed Bigram",
+        "Alphabetised Bigram"
+      )
+    )
+  )
 
-entropy_values %>% 
-  select(level, order, entropy,iteration) %>% 
-  mutate(type = 'observed') %>% 
-  rbind(entropy_values %>% 
-          mutate(entropy = expected_entropy) %>% 
-          select(level, order, entropy,iteration) %>% 
-          mutate(type = 'expected_random')) %>% 
-  mutate(type_iteration = str_c(type, order, iteration, sep = '_')) %>% 
-  # rbind(entropy_values %>% 
-  #         mutate(entropy = expected_entropy_controlled) %>% 
-  #         select(level, order, entropy,iteration) %>% 
-  #         mutate(type = 'expected_controlled')) %>%
-  filter(order!='alphabetical') %>% 
-  ggplot(aes(x = as.factor(level), y = entropy, color = type, shape = type,
-                       group = as.factor(type_iteration))) + 
-  geom_point(size = 2, alpha = 0.2) + 
-  geom_line(linetype = 1) + 
-  geom_point(data = entropy_values %>% 
-               select(level, order, entropy,iteration) %>% 
-               mutate(type = 'observed') %>% 
-               rbind(entropy_values %>% 
-                       mutate(entropy = expected_entropy) %>% 
-                       select(level, order, entropy,iteration) %>% 
-                       mutate(type = 'expected_random')) %>% 
-               mutate(type_iteration = str_c(type, order, iteration, sep = '_')) %>% 
-               filter(order=='alphabetical'),
-             aes(x = as.factor(level), 
-                 y = entropy, shape = type), size = 2, alpha = 0.2, 
-                 color = 'orange',position = position_nudge(x = 0.3)) +
-  theme_classic() +
-  ylim(0,5) + 
-  xlab('Antecedent Length') + 
-  ylab('Entropy in Bits')
+# Summarise bootstrap distributions
+fig7_summary <- fig7_data %>%
+  group_by(condition) %>%
+  summarise(
+    estimate = median(entropy_ratio),
+    lower = quantile(entropy_ratio, 0.025),
+    upper = quantile(entropy_ratio, 0.975),
+    .groups = "drop"
+  )
 
+stopifnot(nrow(fig7_summary) == 3)
+
+# Publication-style plot
+fig7 <- ggplot(
+  fig7_summary,
+  aes(x = condition, y = estimate, colour = condition)
+) +
+  geom_hline(
+    yintercept = 1,
+    linetype = "dashed",
+    colour = "grey55",
+    linewidth = 0.6
+  ) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 0.12,
+    linewidth = 0.9
+  ) +
+  geom_point(size = 4) +
+  scale_colour_manual(
+    values = c(
+      "One antecedent" = "#477B91",
+      "Observed Bigram" = "#287C68",
+      "Alphabetised Bigram" = "#D39339"
+    )
+  ) +
+  scale_x_discrete(
+    labels = c(
+      "One antecedent" = "One preceding\n(B)",
+      "Observed Bigram" = "Two preceding\n(AB, observed order)",
+      "Alphabetised Bigram" = "Two preceding\n(AB, alphabetised)"
+    )
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.07, 0.12))
+  ) +
+  labs(
+    x = NULL,
+    y = "Entropy ratio (observed / expected)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    axis.title.y = element_text(
+      margin = margin(r = 10)
+    ),
+    axis.text.x = element_text(
+      size = 11,
+      colour = "grey20"
+    ),
+    axis.text.y = element_text(
+      colour = "grey20"
+    )
+  )
+
+print(fig7)
+
+# Save publication-ready versions
+ggsave(
+  "Figure7_entropy.tiff",
+  fig7,
+  width = 8,
+  height = 5
+)
+
+ggsave(
+  "Figure7_entropy.png",
+  fig7,
+  width = 8,
+  height = 5,
+  dpi = 400
+)
 ```
 
 Doted lines are predicted for random, lower values mean 'less chaotic'.
@@ -1150,12 +1888,15 @@ The different datasets have different sample sizes. Let's check how the sample s
 
 
 ```{r entro_sample_compare}
+plan(multisession,
+  workers = 16)
 
-sample_entropy_5sec <- sample_entropy(sequences_5sec, dataset_name = '5sec', iterations = 5)
-sample_entropy_rapid <- sample_entropy(sequences_rapid, dataset_name = 'rapid-fire', iterations = 5)
-sample_entropy_solitarygestures <- sample_entropy(sequences_solitary, dataset_name = 'solitarygestures', iterations = 5)
-sample_entropy_overlap <- sample_entropy(sequences_overlap, dataset_name = 'overlap', iterations = 5)
+sample_entropy_5sec <- sample_entropy(sequences_5sec, dataset_name = '5sec', iterations = 50)
+sample_entropy_rapid <- sample_entropy(sequences_rapid, dataset_name = 'rapid-fire', iterations = 50)
+sample_entropy_solitarygestures <- sample_entropy(sequences_solitary, dataset_name = 'solitarygestures', iterations = 50)
+sample_entropy_overlap <- sample_entropy(sequences_overlap, dataset_name = 'overlap', iterations = 50)
 
+plan(sequential)
 ```
 
 
@@ -1163,25 +1904,150 @@ For the first level entropy, this looks like this: essentially, all datasets hav
 
 ```{r entropy_sample_plot_l1, fig.width=10, fig.height=5}
 
-entropy_compare_plot(rbind(sample_entropy_5sec, sample_entropy_rapid, sample_entropy_solitarygestures, sample_entropy_overlap) %>% filter(level == 1), facet = F, upper_y = 1.2) + ylim(0,1) + ggtitle('Entropy Ratio by Sample Size') + labs(color='dataset') 
+entropy_sample_plot_l1 <- 
+  entropy_compare_plot(
+    rbind(sample_entropy_5sec, 
+          sample_entropy_rapid, 
+          sample_entropy_solitarygestures, 
+          sample_entropy_overlap) %>% 
+      filter(level == 1), 
+    facet = F, 
+    upper_y = 1.2) + 
+  ylim(0,1) + 
+  ggtitle('Entropy Ratio by Sample Size') + 
+  labs(color='Dataset') 
+
+ggsave(
+  "Figure5.tiff",
+  plot = entropy_sample_plot_l1,
+  width = 9,
+  height = 5.2
+)
 
 ```
 
 
 We make a table of the different expected and observed entropies for the full dataset for each:
 
-```{r entropy_table}
+```{r entropy_table, cache=TRUE, cache.lazy=FALSE}
 
-rbind(sample_entropy_5sec, sample_entropy_rapid, sample_entropy_solitarygestures, sample_entropy_overlap) %>% 
-  filter(k == 1) %>% 
-  group_by(order, level, dataset) %>% 
-  summarise(entropy = mean(entropy), expected_entropy = mean(expected_entropy)) %>%
-  ungroup() %>% 
-  filter(level == 1) %>% 
-  select(dataset, level, order, entropy, expected_entropy) %>% 
-  mutate(entropy_ratio = entropy / expected_entropy) %>%
-  kable()
 
+# First-order conditional entropy using the FULL dataset
+# H(next gesture | previous gesture)
+
+full_entropy <- function(sequences) {
+
+  # Generate all actual bigrams (no artificial START tokens)
+  ngrams <- ngram_predictor(
+    sequence_variable = sequences,
+    n = 1,
+    add_start = FALSE
+  )
+
+  if (nrow(ngrams) == 0) {
+    stop("No bigrams found in dataset.")
+  }
+
+  # Calculate conditional entropy in bits
+  entropy_value <- infotheo::condentropy(
+    ngrams$consequent,
+    ngrams$antecedent
+  ) %>%
+    natstobits()
+
+  return(as.numeric(entropy_value))
+}
+
+
+# Calculate observed and expected entropy
+# Expected entropy uses independently shuffled datasets
+
+calculate_full_entropy <- function(
+    sequences,
+    dataset_name,
+    iterations = 20000
+) {
+
+  # Observed entropy from ALL sequences
+  observed_entropy <- full_entropy(sequences)
+
+  # Expected entropy from shuffled datasets
+  random_entropies <- replicate(
+    iterations,
+    {
+      shuffled <- shuffle_sequences(sequences)
+      full_entropy(shuffled)
+    }
+  )
+
+  expected_entropy <- mean(random_entropies)
+
+  # Return results
+  tibble(
+    dataset = dataset_name,
+    entropy = observed_entropy,
+    expected_entropy = expected_entropy,
+    entropy_ratio = observed_entropy / expected_entropy
+  )
+}
+
+
+# Make results reproducible
+set.seed(2807)
+
+# Calculate for each of the four sequence definitions
+entropy_table <- bind_rows(
+
+  calculate_full_entropy(
+    sequences_5sec,
+    dataset_name = "5 seconds",
+    iterations = 20000
+  ),
+
+  calculate_full_entropy(
+    sequences_overlap,
+    dataset_name = "overlap",
+    iterations = 20000
+  ),
+
+  calculate_full_entropy(
+    sequences_rapid,
+    dataset_name = "rapid-fire",
+    iterations = 20000
+  ),
+
+  calculate_full_entropy(
+    sequences_solitary,
+    dataset_name = "solitary-gestures-with-waiting",
+    iterations = 20000
+  )
+
+)
+
+
+# Display manuscript table
+entropy_table %>%
+  knitr::kable(
+    digits = 3,
+    col.names = c(
+      "Time-Window",
+      "Entropy",
+      "Expected Entropy",
+      "Entropy Ratio"
+    ),
+    caption = paste(
+      "Observed and expected first-order conditional",
+      "entropies using the full dataset for each time-window."
+    )
+  )
+
+
+# Save results
+write.csv(
+  entropy_table,
+  "entropy_full_dataset.csv",
+  row.names = FALSE
+)
 ```
 
 
@@ -1199,7 +2065,7 @@ process_sequences <- function(sequences, slice_prop = 1) {
     slice_sample(prop = slice_prop)
 }
 
-split_dataset <- function(dataset, k = 10) {
+split_dataset <- function(dataset, k = 50) {
   training_split(dataset, k = k)
 }
 
@@ -1247,17 +2113,16 @@ base_classifiers <- function(input,
     colnames(input_test) = NULL
 
     # Remove any predictors in the testing data that are not present in the training data, and adjust the outcome variable accordingly
-    length_test <- nrow(input_test)
-    rem_test <- sapply(1:ncol(input_train), function(k){
-      which(!(input_test[,k] %in% input_train[,k]))
-    }) %>% unlist() %>% unique()
+    # Keep every held-out observation
+    outcome_train <- as.character(outcome[[i]]$training)
+    outcome_test  <- as.character(outcome[[i]]$testing)
+    
+    stopifnot(
+      nrow(input_train) == length(outcome_train),
+      nrow(input_test) == length(outcome_test)
+    )
 
-    outcome_train <- outcome[[i]]$training %>% as.character()
-    outcome_test <- outcome[[i]]$testing %>% as.character()
-
-    input_test <- input_test[!(1:nrow(input_test) %in% rem_test),] %>% as.data.frame()
-    outcome_test <- outcome_test[!(1:length(outcome_test) %in% rem_test)]
-
+    
     colnames(input_train) <- colnames(input_test) <- str_c('X', 1:ncol(input_train), sep = '')
 
     # Create a data frame for the training predictors, with the outcome variable as the first column
@@ -1281,25 +2146,30 @@ base_classifiers <- function(input,
         step_unknown(all_predictors())
 
       # Fit the recipe to the training data
-      pred_train <- prep(rec) %>% juice() %>% data.frame()
+      pred_train <- prep(rec) %>% bake(new_data = NULL) %>% data.frame()
     }
 
 
     # Align factor levels between the training and testing datasets
-    both_levels <- function(x, y) {
-      union(levels(x %>% as.factor), levels(y %>% as.factor))
-    }
-
-    pred_train <- pred_train %>% mutate(across(everything(), as.character))
-    pred_test <- pred_test %>% mutate(across(everything(), as.character))
-
-    pred_both <- rbind(pred_train, pred_test) %>% mutate(across(everything(), as.factor))
-    out_both <- pred_both %>% pull(outcome)
-    pred_both <- pred_both %>% select(-outcome) %>% mutate(outcome = out_both)
-
-    pred_train <- pred_both[1:nrow(pred_train),]
-    pred_test <- pred_both[(nrow(pred_train)+1):nrow(pred_both),]
-
+    
+    # Define predictor levels using training data only
+    predictor_cols <- setdiff(names(pred_train), "outcome")
+    
+    stopifnot(
+      setequal(
+        predictor_cols,
+        setdiff(names(pred_test), "outcome")
+      )
+    )
+    
+    pred_train <- pred_train %>%
+      mutate(across(all_of(predictor_cols), as.factor))
+    
+    pred_test <- pred_test %>%
+      mutate(across(all_of(predictor_cols), as.factor))
+    
+    
+    
     # If the `inverted` flag is set, reverse the order of columns in the training and testing data frames
     if(inverted){
       outcome_train <- pred_train %>% pull(outcome)
@@ -1337,7 +2207,7 @@ base_classifiers <- function(input,
         as.matrix()  %>%
         data.frame() %>%
         mutate(outcome = outcome_train)
-      colnames(pred_train) <- colnames(pred_both)
+      colnames(pred_train) <- c(predictor_cols, "outcome")
 
       pred_test <- lapply(1:nrow(pred_test), function(x){
         data.frame(t(sort(as.character(input_test2[x,]))))
@@ -1346,15 +2216,15 @@ base_classifiers <- function(input,
         as.matrix()  %>%
         data.frame() %>%
         mutate(outcome = outcome_test)
-      colnames(pred_test) <- colnames(pred_both)
+      colnames(pred_test) <- c(predictor_cols, "outcome")
     }
 
     # Remove rows in the test dataset where the test dataset has levels that are not part of the training
-    for(i in seq_along(pred_test)){
-      pred_test[!(pred_test[,i] %in% pred_train[,i]), i] = NA
-    }
-
-    pred_test <- pred_test %>% na.omit()
+    
+    # Verify that no held-out observations were dropped
+    stopifnot(
+      nrow(pred_test) == length(outcome_test)
+    )
 
     # turn outcomes into factors
 
@@ -1365,7 +2235,7 @@ base_classifiers <- function(input,
 
     classifier  <- switch(architecture,
                           "nb" = naive_Bayes(Laplace = 0.01, engine = 'naivebayes'),
-                          "mlp" = mlp(hidden_units = 24, dropout = 0.01, epochs = 30, mode = 'classification') %>% set_engine('nnet', MaxNWts = 10000000),
+                          "mlp" = mlp(hidden_units = 24, dropout = 0.01, epochs = 30, mode = 'classification') %>% set_engine('nnet', MaxNWts = 2000000),
                           "forest" = rand_forest(mtry = 3, trees = 1000) %>%
                             set_engine("ranger", importance = "impurity", num_threads = 10),
                           "svm" = svm_poly(engine = "kernlab"),
@@ -1378,8 +2248,17 @@ base_classifiers <- function(input,
     classifier_wf <-  workflow() %>%
       add_model(classifier %>%
       set_mode("classification")) %>%
-      add_formula(outcome ~ .) %>%
-      step_naomit()
+      add_recipe(
+        recipe(outcome ~ ., data = pred_train) %>%
+          recipes::step_unknown(
+            all_nominal_predictors(),
+            new_level = ".missing"
+          ) %>%
+          recipes::step_novel(
+            all_nominal_predictors(),
+            new_level = ".unseen"
+          )
+      )
 
 
     # Fit a machine learning classifier model to the training data
@@ -1391,20 +2270,31 @@ base_classifiers <- function(input,
     # Add a column for the true outcomes from the test data
     # Convert the predicted outcomes and true outcomes to factors
     # Suppress warnings that may arise during the conversion
-    model.results <- predict(classifier_fit, pred_test) %>%
+    model.results <- predict(
+      classifier_fit,
+      pred_test %>% select(-outcome)
+    ) %>%
       bind_cols(target = as.factor(as.character(pred_test$outcome))) %>%
       mutate(.pred_class = as.factor(as.character(.pred_class))) %>%
       suppressWarnings()
 
     # Calculate the accuracy of the model by counting the number of correct predictions
     # (where the predicted class is the same as the target class) and dividing by the total number of test samples
-    accuracy.nb <- model.results %>%
-      filter(as.character(target) == (.pred_class)) %>%
-      nrow() / length_test
+    accuracy.nb <- mean(
+      as.character(model.results$target) ==
+        as.character(model.results$.pred_class)
+    )
 
     # Predict class probabilities
-    class_probs <- predict(classifier_fit, new_data = pred_test, type = "prob")
-    colnames(class_probs) <- colnames(class_probs) %>% str_remove_all('.pred_')
+    class_probs <- predict(
+      classifier_fit,
+      new_data = pred_test %>% select(-outcome),
+      type = "prob"
+    )
+    
+    colnames(class_probs) <- sub(
+      "^\\.pred_", "", colnames(class_probs)
+    )
 
     # if(nlevels(pred_test$outcome) == 2){
     #   class_probs_est <- unlist(sapply(seq_along(pred_test$outcome), function(y) class_probs[y, which(levels(pred_test$outcome) == as.character(pred_test$outcome[y]))]))
@@ -1415,13 +2305,33 @@ base_classifiers <- function(input,
     # Calculate the ROC and AUC
 
     # Calculate the log-likelihood
-    predicted_probs <- sapply(1:nrow(class_probs), function(x){class_probs[x, pred_test$outcome]}) %>% unlist()
-    log_likelihood <- sum(log(predicted_probs)[!is.infinite(log(predicted_probs))], na.rm = T)/nrow(pred_test)
-
+    
+# Account for true outcome classes absent from training
+    prob_mat <- as.matrix(class_probs)
+    true_labels <- as.character(pred_test$outcome)
+    
+    true_col <- match(
+      true_labels,
+      colnames(prob_mat)
+    )
+    
+    predicted_probs <- rep(0, length(true_labels))
+    matched <- which(!is.na(true_col))
+    
+    if (length(matched) > 0) {
+      predicted_probs[matched] <-
+        prob_mat[cbind(matched, true_col[matched])]
+    }
+    
+    # Numerical floor to avoid log(0)
+    log_likelihood <- mean(
+      log(pmax(predicted_probs, 1e-12))
+    )
+    
     # Save the predicted and expected outcomes for further analysis
     observed.sampled <- model.results$.pred_class
     expected <- as.character(pred_test$outcome)
-
+    
     return(list(
       accuracy.sampled = accuracy.nb,
       sample.size = nrow(input_train),
@@ -1478,7 +2388,7 @@ base_classifiers <- function(input,
   mis.matr <- graph_from_edgelist(as.matrix(misclass[, c("expected", "observed")]), directed = TRUE)
   edge.attributes(mis.matr)$probability <- misclass$misclassification.probability
   mis.matr <- mis.matr %>%
-    get.adjacency(attr = "probability") %>%
+    as_adjacency_matrix(attr = "probability") %>%
     as.matrix()
 
   # Create a heatmap of the misclassification probabilities
@@ -1523,7 +2433,7 @@ base_classifiers <- function(input,
       themis::step_upsample(outcome, over_ratio = 1, skip = FALSE)
 
     # Fit the recipe to the training data
-    pred_full <- prep(rec) %>% juice() %>% data.frame()
+    pred_full <- prep(rec) %>% bake(new_data = NULL) %>% data.frame()
   }
 
   # If the `inverted` flag is set, reverse the order of columns in the training and testing data frames
@@ -1545,19 +2455,21 @@ base_classifiers <- function(input,
   # If the `randomised` flag is set, shuffle the rows of the training and testing data frames
   if(randomised){
     outcome_full <- pred_full %>% pull(outcome)
+    input_full2 <- pred_full %>% select(-outcome)
 
-    pred_full <- pred_full %>%
-      select(-outcome) %>%
+    pred_full <- lapply(1:nrow(pred_full), function(x){
+      data.frame(t(sort(as.character(input_full2[x,]))))
+    }) %>%
+      bind_rows() %>%
+      as.matrix() %>%
       data.frame() %>%
-      rowwise() %>%
-      sample() %>%
-      ungroup() %>%
       mutate(outcome = outcome_full)
+    colnames(pred_full) <- c(colnames(input_full2), 'outcome')
   }
 
   classifier  <- switch(architecture,
                         "nb" = naive_Bayes(Laplace = 0.01, engine = 'naivebayes'),
-                        "mlp" = mlp(hidden_units = 12, dropout = 0.1, epochs = 50, engine = 'keras', verbose = FALSE),
+                        "mlp" = mlp(hidden_units = 12, dropout = 0.1, epochs = 50, mode = 'classification') %>% set_engine('nnet', MaxNWts = 2000000),
                         "forest" = rand_forest(mtry = 3, trees = 1000, engine = 'ranger'),
                         "svm" = svm_poly(engine = "kernlab"),
                         "boost" = boost_tree(engine = 'xgboost'),
@@ -1570,8 +2482,10 @@ base_classifiers <- function(input,
   classifier_wf <-  workflow() %>%
     add_model(classifier %>%
                 set_mode("classification")) %>%
-    add_formula(outcome ~ .) %>%
-    step_naomit()
+    add_recipe(
+      recipe(outcome ~ ., data = pred_full) %>%
+        step_naomit(all_predictors())
+    )
 
 
   # Fit a machine learning classifier model to the training data
@@ -1581,7 +2495,7 @@ base_classifiers <- function(input,
     list(
       full_model = extract_fit_parsnip(classifier_fit),
       element_correct = element_correct,
-      accuracy = mean(unlist(nb_pred$accuracy.sampled), na.rm = T),
+      accuracy = mean(plot.exp$predicted == plot.exp$expected),
       accuracy_distribution = unlist(nb_pred$accuracy.sampled),
       roc_auc = NA,
       roc_auc_distribution = NA,
@@ -1594,18 +2508,45 @@ base_classifiers <- function(input,
   )
 }
 
-training_split <- function(sequence_object,
-                           k = 1) {
+training_split <- function(sequence_object, k = 50) {
 
-  # if k == 1, split 80/20 into training and test set
+  # Each rownumber identifies the original gesture sequence
+  stopifnot("rownumber" %in% names(sequence_object))
+
+  n_groups <- dplyr::n_distinct(sequence_object$rownumber)
+
+  if (n_groups < 2) {
+    stop("At least two original sequences are required.")
+  }
 
   if (k == 1) {
-    so.kfold <- initial_split(sequence_object, prop = 8 / 10)
+
+    # Grouped 80/20 training/test split
+    so.kfold <- list(
+      splits = list(
+        rsample::group_initial_split(
+          sequence_object,
+          group = rownumber,
+          prop = 0.8
+        )
+      )
+    )
+
+  } else {
+
+    if (k > n_groups) {
+      stop("Number of folds exceeds number of sequences.")
+    }
+
+    # All n-grams from each sequence stay in the same fold
+    so.kfold <- rsample::group_vfold_cv(
+      sequence_object,
+      group = rownumber,
+      v = k,
+      balance = "observations"
+    )
   }
-  # if k > 1, split into that many folds
-  if (k > 1) {
-    so.kfold <- vfold_cv(sequence_object, v = k)
-  }
+
   return(so.kfold)
 }
 
@@ -1670,7 +2611,7 @@ sequence_pad <- function(sequence_variable,
     in_id <- lapply(fold_list$splits, function(x){x$in_id})
   }
 
-  # select sequence variable
+  # Clean sequences
   new_data <- sequence_variable %>%
     unlist() %>%
     str_replace_all('\\.', replacement = '') %>%
@@ -1678,38 +2619,36 @@ sequence_pad <- function(sequence_variable,
     str_replace_all('START', '') %>%
     str_replace_all(',', '')
 
-  # create tokenizer
-  seq_tokenizer <- text_tokenizer(1000000,
-    lower = FALSE,
-    split = " ",
-    char_level = FALSE
-  )
+  # Build vocabulary and assign 1-based integer indices
+  all_tokens <- unique(unlist(str_split(new_data, ' ')))
+  all_tokens <- all_tokens[nchar(all_tokens) > 0]
+  token_index <- setNames(seq_along(all_tokens), all_tokens)
 
-  # apply tokenizer to sequences
-  fit_text_tokenizer(seq_tokenizer, new_data)
-  new_data <- texts_to_sequences(seq_tokenizer, new_data)
+  # Convert each sequence to integers, then post-pad / truncate to length n.
+  # do.call(rbind, lapply(...)) always produces an m×n matrix, unlike t(sapply(...))
+  # which transposes incorrectly when n = 1 (returns a 1×m matrix instead).
+  new_data <- do.call(rbind, lapply(new_data, function(seq) {
+    tokens <- str_split(seq, ' ')[[1]]
+    tokens <- tokens[nchar(tokens) > 0]
+    ids <- as.integer(token_index[tokens])
+    ids[is.na(ids)] <- 0L
+    length(ids) <- n       # extends with NA if too short, truncates if too long
+    ids[is.na(ids)] <- 0L  # replace NA padding with 0
+    ids
+  }))
 
-  new_data <- new_data %>%
-    pad_sequences(
-      maxlen = n,
-      padding = "post",
-      value = 0
+  # Split into folds
+  return_list <- lapply(in_id, function(i) {
+    list(
+      training = new_data[i, , drop = FALSE],
+      testing  = new_data[!(1:nrow(new_data) %in% i), , drop = FALSE]
     )
-
-  # add tokenized data to splits
-
-  return_list <- lapply(in_id, function(i){
-
-    # add outcome data framen
-    seq_training <- new_data[i,]
-    seq_testing <- new_data[!(1:nrow(new_data) %in% i),]
-
-    return(list(training = seq_training,
-                testing = seq_testing))
   })
 
-  return(list(return_list = return_list,
-         tokenizer = seq_tokenizer))
+  return(list(
+    return_list = return_list,
+    tokenizer   = list(word_index = token_index)
+  ))
 }
 
 ```
@@ -1721,9 +2660,9 @@ sequence_pad <- function(sequence_variable,
 ```{r markov_predictions}
 
 # Set the number of bootstraps; in paper, it's 10
-number_bootstraps <- 5
+number_bootstraps <- 50
 # Set the sample size splitting (how finely should data be split); in paper is 0.1
-sample_size_split <- 0.2
+sample_size_split <- 0.1
 
 # Process each dataset
 datasets <- list(sequences_overlap, sequences_rapid, sequences_solitary, sequences_5sec)
@@ -1793,14 +2732,28 @@ ngram_antecedent_3gram <-
                   n = 2, add_start = TRUE) %>% 
   # separate antecedent
   separate(antecedent, into = c('A', 'B'), sep = ' ', remove = FALSE) %>% 
-  filter(A != 'START') 
+  filter(!str_detect(A, "^\\[?START\\]?$"))
   
 
 # # set split into training and test data
 
 split_set_3gram <- 
   training_split(ngram_antecedent_3gram,
-                 k = 10)
+                 k = 50)
+
+# Verify no leakage between training and testing
+no_leakage <- vapply(
+  split_set_3gram$splits,
+  function(s) {
+    train_ids <- unique(rsample::analysis(s)$rownumber)
+    test_ids  <- unique(rsample::assessment(s)$rownumber)
+
+    length(intersect(train_ids, test_ids)) == 0
+  },
+  logical(1)
+)
+
+stopifnot(all(no_leakage))
 
 # set outcome variable
 
@@ -1821,6 +2774,77 @@ input_3gram <- sequence_pad(
 seq_tok <- input_3gram$tokenizer
 input_all <- input_3gram$return_list  
 
+
+# Map token IDs back to gesture names
+id_to_gesture <- setNames(
+  names(seq_tok$word_index),
+  as.character(seq_tok$word_index)
+)
+
+# Convert both predictor columns to actual gesture names
+decode_AB <- function(x) {
+  x <- as.matrix(x)
+
+  stopifnot(ncol(x) == 2)
+
+  decoded <- unname(
+    id_to_gesture[as.character(x)]
+  )
+
+  stopifnot(!anyNA(decoded))
+
+  matrix(
+    decoded,
+    nrow = nrow(x),
+    ncol = 2,
+    dimnames = list(NULL, c("X1", "X2"))
+  )
+}
+
+# Alphabetise the two gestures within each row
+alphabetise_AB <- function(x) {
+  x <- as.matrix(x)
+
+  result <- x
+  swap <- x[, 1] > x[, 2]
+
+  result[swap, 1] <- x[swap, 2]
+  result[swap, 2] <- x[swap, 1]
+
+  result
+}
+
+# Observed temporal order
+input_AB_observed <- lapply(
+  input_all,
+  function(fold) lapply(fold, decode_AB)
+)
+
+# Alphabetised order
+input_AB_alphabetised <- lapply(
+  input_AB_observed,
+  function(fold) lapply(fold, alphabetise_AB)
+)
+
+# Check that alphabetisation is correct
+for (i in seq_along(input_AB_observed)) {
+  for (split in c("training", "testing")) {
+
+    original <- input_AB_observed[[i]][[split]]
+    alphabetised <- input_AB_alphabetised[[i]][[split]]
+
+    expected <- t(apply(original, 1, sort))
+
+    stopifnot(
+      identical(
+        unname(alphabetised),
+        unname(expected)
+      )
+    )
+  }
+}
+
+
 input_A <- lapply(input_all, function(a){
     aa <- lapply(1:2, function(b){
       a[[b]][,1]
@@ -1838,35 +2862,7 @@ input_B <- lapply(input_all, function(a){
   })
 
 
-input_A <- lapply(input_A, function(a){
-  outlier <- setdiff(1:(input_A %>% unlist() %>% max()), input_A %>% 
-                                unlist() %>% 
-                                table %>% 
-                                names)
-    aa <- lapply(1:2, function(b){
-      bb <- a[[b]]
-      bb[bb > min(outlier)] = 
-        bb[bb > min(outlier)] - 1
-      return(bb)
-    })
-    names(aa) <- c('training', 'testing')
-    return(aa)
-  })
 
-input_B <- lapply(input_B, function(a){
-  outlier <- setdiff(1:(input_B %>% unlist() %>% max()), input_B %>% 
-                                unlist() %>% 
-                                table %>% 
-                                names)
-    aa <- lapply(1:2, function(b){
-      bb <- a[[b]]
-      bb[bb > min(outlier)] = 
-        bb[bb > min(outlier)] - 1
-      return(bb)
-    })
-    names(aa) <- c('training', 'testing')
-    return(aa)
-  })
 ```
 
 
@@ -1874,128 +2870,490 @@ input_B <- lapply(input_B, function(a){
 
 ```{r next_element_sequence_prediction, cache.lazy=FALSE}
 
-nb_A <- 
-  base_classifiers(input = input_A,
-                   outcome = outcome_3gram, upsample = TRUE)
 
-nb_B <- 
-  base_classifiers(input = input_B,
-                   outcome = outcome_3gram, upsample = TRUE)
+# A: first preceding gesture
+nb_A <- base_classifiers(
+  input = input_A,
+  outcome = outcome_3gram,
+  upsample = TRUE
+)
 
-nb_AB <- 
-  base_classifiers(input = input_all,
-                   outcome = outcome_3gram, upsample = TRUE)
+# B: immediately preceding gesture
+nb_B <- base_classifiers(
+  input = input_B,
+  outcome = outcome_3gram,
+  upsample = TRUE
+)
 
-nb_AB_randomised <- 
-  base_classifiers(input = input_all,
-                   outcome = outcome_3gram, 
-                   randomised = TRUE, 
-                   upsample = TRUE)
+# AB: both gestures, preserving their original order
+
+# Observed bigram: preserve temporal order
+set.seed(2807)
+
+nb_AB <- base_classifiers(
+  input = input_AB_observed,
+  outcome = outcome_3gram,
+  randomised = FALSE,
+  upsample = TRUE
+)
+
+# Alphabetised bigram: AB and BA become equivalent
+set.seed(2807)
+
+nb_AB_unordered <- base_classifiers(
+  input = input_AB_alphabetised,
+  outcome = outcome_3gram,
+  randomised = FALSE,
+  upsample = TRUE
+)
+
+# Confirm identical numbers of CV folds
+stopifnot(
+  length(nb_A$accuracy_distribution) ==
+    length(nb_B$accuracy_distribution),
+  length(nb_B$accuracy_distribution) ==
+    length(nb_AB$accuracy_distribution),
+  length(nb_AB$accuracy_distribution) ==
+    length(nb_AB_unordered$accuracy_distribution)
+)
 
 ```
+
+
 
 ```{r next_element_sequence_plot}
 
+
+# Number of cross-validation folds
+fold_n <- length(nb_AB$accuracy_distribution)
+
+# Extract fold-level results
+make_fold_results <- function(predictor, model) {
+
+  stopifnot(
+    length(model$accuracy_distribution) == fold_n,
+    length(model$log_likelihood_distribution) == fold_n
+  )
+
+  tibble(
+    iteration = seq_len(fold_n),
+    predictor = predictor,
+    method = "NB",
+    accuracy = as.numeric(model$accuracy_distribution),
+    log_likelihood =
+      as.numeric(model$log_likelihood_distribution)
+  )
+}
+
+# Combine four models
 plotting <- bind_rows(
-  data.frame(predictor = 'A', 
-             method = 'NB', 
-             log_likelihood = nb_A$log_likelihood_distribution, 
-             accuracy = nb_A$accuracy_distribution, 
-             roc_auc = nb_A$roc_auc_distribution),
-  data.frame(predictor = 'B', 
-             method = 'NB', 
-             log_likelihood = nb_B$log_likelihood_distribution, 
-             accuracy = nb_B$accuracy_distribution, 
-             roc_auc = nb_B$roc_auc_distribution),
-  data.frame(predictor = 'AB', 
-             method = 'NB', 
-             log_likelihood = nb_AB$log_likelihood_distribution, 
-             accuracy = nb_AB$accuracy_distribution, 
-             roc_auc = nb_AB$roc_auc_distribution),
-  data.frame(predictor = 'rBA', 
-             method = 'NB', 
-             log_likelihood = nb_AB_randomised$log_likelihood_distribution, 
-             accuracy = nb_AB_randomised$accuracy_distribution, 
-             roc_auc = nb_AB_randomised$roc_auc_distribution)
-) %>% mutate(iteration = rep(1:length(nb_AB$accuracy_distribution), 4))
+  make_fold_results("A", nb_A),
+  make_fold_results("B", nb_B),
+  make_fold_results("AB", nb_AB),
+  make_fold_results("rAB", nb_AB_unordered)
+) %>%
+  mutate(
+    predictor = factor(
+      predictor,
+      levels = c("A", "B", "AB", "rAB")
+    )
+  )
 
-xxa <- aggregate(plotting$accuracy, by = list(plotting$predictor, plotting$method), mean)
-colnames(xxa) <- c('predictor','method','accuracy')
-xxb <- aggregate(plotting$log_likelihood, by = list(plotting$predictor, plotting$method), mean)
-colnames(xxa) <- c('predictor','method','accuracy')
-colnames(xxb) <- c('predictor','method','log_likelihood')
+# Check completeness
+stopifnot(
+  nrow(plotting) == 4 * fold_n,
+  all(table(plotting$predictor) == fold_n),
+  !anyNA(plotting$accuracy)
+)
 
-plotting$predictor <- factor(plotting$predictor, levels = c('A' , 'B', 'AB', 'rBA'))
+# Mean accuracy by model
+fold_sizes <- vapply(
+  input_all,
+  function(x) nrow(as.matrix(x$testing)),
+  numeric(1)
+)
 
-p.accuracy <- ggplot(plotting,
-                     aes(
-                       x = predictor,
-                       y = accuracy,
-                       group = as.factor(iteration)
-                     )) + geom_crossbar(
-                       data = xxa,
-                       aes(
-                         x = predictor,
-                         ymin = accuracy,
-                         ymax = accuracy,
-                         y = accuracy,
-                         group = predictor
-                       ),
-                       width = 0.5,
-                       color = 'red'
-                     ) +
-  geom_point(alpha = 0.3, size = 3) +
-  geom_line(linetype = 2) +
-  ylim(0, 1) +
+xxa <- plotting %>%
+  mutate(test_n = fold_sizes[iteration]) %>%
+  group_by(predictor, method) %>%
+  summarise(
+    accuracy = weighted.mean(accuracy, test_n),
+    .groups = "drop"
+  )
+
+# Mean log-likelihood by model
+xxb <- plotting %>%
+  group_by(predictor, method) %>%
+  summarise(
+    log_likelihood = mean(log_likelihood),
+    .groups = "drop"
+  )
+
+# All six paired comparisons
+# Raw p-values and BH/FDR-adjusted p-values
+p_test_accuracy <- plotting %>%
+  arrange(predictor, iteration) %>%
+  rstatix::pairwise_t_test(
+    accuracy ~ predictor,
+    paired = TRUE,
+    p.adjust.method = "BH"
+  ) %>%
+  mutate(
+    method = "NB",
+    predictor1 = as.character(group1),
+    predictor2 = as.character(group2)
+  ) %>%
+  select(
+    method,
+    predictor1,
+    predictor2,
+    p,
+    p.adj,
+    p.adj.signif
+  )
+
+# Direct test of order dependence: AB vs rAB
+order_comparison_by_fold <- plotting %>%
+  filter(predictor %in% c("AB", "rAB")) %>%
+  select(iteration, predictor, accuracy) %>%
+  pivot_wider(
+    names_from = predictor,
+    values_from = accuracy
+  ) %>%
+  mutate(
+    AB_minus_rAB = AB - rAB
+  )
+
+order_comparison_summary <- tibble(
+  mean_AB_accuracy =
+    mean(order_comparison_by_fold$AB),
+  mean_unordered_accuracy =
+    mean(order_comparison_by_fold$rAB),
+  mean_AB_minus_rAB =
+    mean(order_comparison_by_fold$AB_minus_rAB)
+) %>%
+  bind_cols(
+    p_test_accuracy %>%
+      filter(
+        (predictor1 == "AB" & predictor2 == "rAB") |
+        (predictor1 == "rAB" & predictor2 == "AB")
+      ) %>%
+      select(p, p.adj)
+  )
+
+# Display tables
+knitr::kable(
+  xxa,
+  digits = 4,
+  caption = "Mean classification accuracy"
+)
+
+knitr::kable(
+  p_test_accuracy,
+  digits = 4,
+  caption = "Paired comparisons with FDR correction"
+)
+
+knitr::kable(
+  order_comparison_summary,
+  digits = 4,
+  caption = "Effect of antecedent order: AB versus rAB"
+)
+
+# Figure 8: Classification accuracy
+p.accuracy <- ggplot(
+  plotting,
+  aes(
+    x = predictor,
+    y = accuracy,
+    group = factor(iteration)
+  )
+) +
+  geom_line(
+    linetype = 2,
+    alpha = 0.45
+  ) +
+  geom_point(
+    alpha = 0.3,
+    size = 3
+  ) +
+  geom_crossbar(
+    data = xxa,
+    aes(
+      x = predictor,
+      y = accuracy,
+      ymin = accuracy,
+      ymax = accuracy,
+      group = predictor
+    ),
+    inherit.aes = FALSE,
+    width = 0.5,
+    colour = "red"
+  ) +
+  coord_cartesian(ylim = c(0, 1)) +
   theme_classic() +
-  facet_wrap( ~ method) +
-  ggtitle('Accuracy Predict Next Element')
+  labs(
+    title = "Accuracy predicting next gesture",
+    x = "Antecedent information",
+    y = "Held-out accuracy"
+  )
 
-p_test_accuracy <-
-  bind_rows(plotting %>% 
-              filter(method == 'NB') %>% 
-              pairwise_t_test(accuracy ~ predictor, paired = T,
-                              p.adjust.method = 'fdr') %>% 
-              mutate(method = 'NB') %>% 
-              select(method, group1, group2, p.adj,p.adj.signif) %>% 
-              mutate(p.adj = round(p.adj, 4))) %>% 
-  mutate(predictor1 = group1, predictor2 = group2) %>% 
-  select(-group1, -group2)
-
-
-p.llh <- ggplot(plotting,
-                     aes(
-                       x = predictor,
-                       y = log_likelihood,
-                       group = as.factor(iteration)
-                     )) + geom_crossbar(
-                       data = xxb,
-                       aes(
-                         x = predictor,
-                         ymin = log_likelihood,
-                         ymax = log_likelihood,
-                         y = log_likelihood,
-                         group = predictor
-                       ),
-                       width = 0.5,
-                       color = 'red'
-                     ) +
-  geom_point(alpha = 0.3, size = 3) +
-  geom_line(linetype = 2) +
+# Equivalent plot for log-likelihood
+p.llh <- ggplot(
+  plotting,
+  aes(
+    x = predictor,
+    y = log_likelihood,
+    group = factor(iteration)
+  )
+) +
+  geom_line(
+    linetype = 2,
+    alpha = 0.45
+  ) +
+  geom_point(
+    alpha = 0.3,
+    size = 3
+  ) +
+  geom_crossbar(
+    data = xxb,
+    aes(
+      x = predictor,
+      y = log_likelihood,
+      ymin = log_likelihood,
+      ymax = log_likelihood,
+      group = predictor
+    ),
+    inherit.aes = FALSE,
+    width = 0.5,
+    colour = "red"
+  ) +
   theme_classic() +
-  facet_wrap( ~ method) +
-  ggtitle('Log Likelihood Predict Next Element')
+  labs(
+    title = "Log-likelihood predicting next gesture",
+    x = "Antecedent information",
+    y = "Mean held-out log probability"
+  )
 
-p.roc <- ggplot(plotting, 
-       aes(x = as.factor(method), y = roc_auc, fill = predictor, color = predictor, shape = predictor)) +  
-  geom_point(alpha = 0.8, size = 3) + 
-  theme_classic() +
-  ggtitle('ROC Predict Next Element')
+# Export numerical results
+write.csv(
+  plotting,
+  "next_element_accuracy_all_four_models.csv",
+  row.names = FALSE
+)
 
+write.csv(
+  p_test_accuracy,
+  "next_element_accuracy_paired_tests.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  order_comparison_summary,
+  "next_element_order_comparison.csv",
+  row.names = FALSE
+)
 
 ```
 
-```{r plot_accuracy, fig.width=10, fig.height=5}
-p.accuracy
+
+
+
+```{r plot_accuracy, fig.width=11, fig.height=5.2, cache=FALSE}
+
+
+# Data from existing classifier results
+fig8_data <- plotting %>%
+  mutate(
+    predictor = factor(
+      as.character(predictor),
+      levels = c("A", "B", "AB", "rAB")
+    )
+  ) %>%
+  filter(is.finite(accuracy))
+
+stopifnot(
+  all(c("A", "B", "AB", "rAB") %in%
+        as.character(unique(fig8_data$predictor)))
+)
+
+# Consistent colour scheme
+model_colours <- c(
+  "A" = "#9CABB5",
+  "B" = "#628AA0",
+  "AB" = "#287C68",
+  "rAB" = "#D39339"
+)
+
+# PANEL A: Accuracy across cross-validation folds
+
+fig8_left <- ggplot(
+  fig8_data,
+  aes(x = predictor, y = accuracy, fill = predictor)
+) +
+  geom_boxplot(
+    width = 0.48,
+    alpha = 0.35,
+    outlier.shape = NA,
+    colour = "grey30",
+    linewidth = 0.5
+  ) +
+  geom_jitter(
+    width = 0.13,
+    height = 0,
+    alpha = 0.35,
+    size = 1.5,
+    colour = "grey25"
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3.5,
+    fill = "white",
+    colour = "black"
+  ) +
+  scale_fill_manual(values = model_colours) +
+  scale_x_discrete(
+    labels = c(
+      "A" = "Earlier\n(A)",
+      "B" = "Previous\n(B)",
+      "AB" = "Observed Bigram\n(AB)",
+      "rAB" = "Alphabetised Bigram\n(rAB)"
+    )
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(accuracy = 1),
+    expand = expansion(mult = c(0.06, 0.10))
+  ) +
+  labs(
+    title = "A   Prediction accuracy",
+    x = NULL,
+    y = "Correctly predicted gestures (%)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 12),
+    axis.text.x = element_text(size = 10),
+    axis.title.y = element_text(
+      margin = margin(r = 8)
+    )
+  )
+
+
+# PANEL B: Paired difference between AB and rAB
+
+paired_difference <- fig8_data %>%
+  filter(predictor %in% c("AB", "rAB")) %>%
+  select(iteration, predictor, accuracy) %>%
+  pivot_wider(
+    names_from = predictor,
+    values_from = accuracy
+  ) %>%
+  mutate(
+    accuracy_difference = AB - rAB
+  )
+
+stopifnot(
+  nrow(paired_difference) ==
+    n_distinct(fig8_data$iteration),
+  all(is.finite(paired_difference$accuracy_difference))
+)
+
+mean_difference <- mean(
+  paired_difference$accuracy_difference
+)
+
+fig8_right <- ggplot(
+  paired_difference,
+  aes(x = "AB - rAB", y = accuracy_difference)
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey50",
+    linewidth = 0.7
+  ) +
+  geom_boxplot(
+    width = 0.28,
+    fill = "#287C68",
+    alpha = 0.3,
+    outlier.shape = NA,
+    linewidth = 0.5
+  ) +
+  geom_jitter(
+    width = 0.10,
+    height = 0,
+    size = 1.6,
+    alpha = 0.45,
+    colour = "#287C68"
+  ) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 4,
+    fill = "white",
+    colour = "black"
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(accuracy = 1),
+    expand = expansion(mult = c(0.12, 0.12))
+  ) +
+  labs(
+    title = "B   Does order improve prediction?",
+    subtitle = sprintf(
+      "Mean difference: %+.1f percentage points",
+      100 * mean_difference
+    ),
+    x = NULL,
+    y = "Accuracy difference (AB - unordered AB)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    plot.subtitle = element_text(
+      size = 10,
+      colour = "grey35"
+    ),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.y = element_text(
+      margin = margin(r = 8)
+    )
+  )
+
+
+# Combine the two panels
+
+fig8_combined <- gridExtra::arrangeGrob(
+  fig8_left,
+  fig8_right,
+  ncol = 2,
+  widths = c(1.8, 1)
+)
+
+grid::grid.newpage()
+grid::grid.draw(fig8_combined)
+
+
+# Export publication-quality versions
+
+ggsave(
+  "Figure8_accuracy.tiff",
+  plot = fig8_left,
+  width = 11,
+  height = 5.2
+)
+
+ggsave(
+  "Figure8_accuracy.png",
+  plot = fig8_combined,
+  width = 11,
+  height = 5.2,
+  dpi = 400
+)
+
 ```
 
